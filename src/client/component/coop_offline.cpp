@@ -24,7 +24,15 @@
 //   0x1403D6ED0  startPrivateListen-Logik: bei false -> 0x1407059E0(controller, 9, 1, 0)
 //   0x1407059E0  Fehler-Popup, reason 9 -> 0x1406065F0 -> "Dienst nicht verfuegbar"
 //
-// Diese Stufe patcht nur die beiden "Online gesperrt / warte auf Dienst"-Pruefungen.
+// Stufe 2 (nach Test: "Error: XBOXLIVE_LIVEERROR"):
+//   0x1405CE7B0  Lobby-Sitzung anlegen (wird pro Lobby-Slot aufgerufen)
+//     0x1405CE80D  call 0x1406FDEE0  -> fragt den Demonware-Lobbydienst; ohne DW = Fehler
+//     0x1405CE8E7  -> "XBOXLIVE_LIVEERROR"
+//     0x1405CE882  Erfolgszweig: Sitzung lokal anlegen (Weg, den das Spiel ohne DW-Objekt
+//                  ueber den stillgelegten Check 0x1407058A0 nehmen wuerde)
+//   Patch: an 0x1405CE80D direkt in den Erfolgszweig springen (EB 73 = jmp +0x73).
+//
+// Stufe 1 patcht nur die beiden "Online gesperrt / warte auf Dienst"-Pruefungen.
 // Live_IsUserSignedInToDemonware bleibt unveraendert (22 Aufrufer), damit das Spiel
 // keine echten Demonware-Anfragen startet.
 
@@ -34,6 +42,8 @@ namespace coop_offline
 	{
 		constexpr auto live_is_online_blocked = 0x140705CD0;
 		constexpr auto live_is_waiting_for_online_services = 0x140632B00;
+
+		constexpr auto lobby_session_dw_query = 0x1405CE80D;
 
 		constexpr auto dw_status = 0x14D082584;   // int, 7 = verbunden
 		constexpr auto dw_blocked = 0x14D082595;  // bool
@@ -54,6 +64,11 @@ namespace coop_offline
 			patch_return_zero(live_is_online_blocked);
 			patch_return_zero(live_is_waiting_for_online_services);
 
+			// jmp short 0x1405CE882 (Lobby-Sitzung ohne Demonware anlegen)
+			utils::hook::set<std::uint8_t>(lobby_session_dw_query, 0xEB);
+			utils::hook::set<std::uint8_t>(lobby_session_dw_query + 1, 0x73);
+
+			console::info("[coop] Lobby-Sitzung ohne Demonware aktiviert\n");
 			console::info("[coop] Online-Pruefungen fuer den Koop ueberbrueckt\n");
 
 			command::add("coop_status", []()
