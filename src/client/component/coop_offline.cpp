@@ -32,6 +32,12 @@
 //                  ueber den stillgelegten Check 0x1407058A0 nehmen wuerde)
 //   Patch: an 0x1405CE80D direkt in den Erfolgszweig springen (EB 73 = jmp +0x73).
 //
+// Stufe 3 (nach Test: "COOP_HOSTTIMEOUT"):
+//   0x1403DA790  Lobby-Frame: wenn coop_matching_type_search (Dvar 0x141EACF80) aus ist,
+//                die Sitzung aktiv ist, aber [sitzung+0x68] (von Demonware bestaetigt)
+//                nach 12 s (0x2EE0 ms) nicht gesetzt ist -> COOP_HOSTTIMEOUT
+//   0x1403DA80F  jne 0x1403DA84A (75 39) -> jmp (EB 39): Timeout ueberspringen
+//
 // Stufe 1 patcht nur die beiden "Online gesperrt / warte auf Dienst"-Pruefungen.
 // Live_IsUserSignedInToDemonware bleibt unveraendert (22 Aufrufer), damit das Spiel
 // keine echten Demonware-Anfragen startet.
@@ -44,6 +50,8 @@ namespace coop_offline
 		constexpr auto live_is_waiting_for_online_services = 0x140632B00;
 
 		constexpr auto lobby_session_dw_query = 0x1405CE80D;
+
+		constexpr auto lobby_host_timeout_check = 0x1403DA80F;
 
 		constexpr auto dw_status = 0x14D082584;   // int, 7 = verbunden
 		constexpr auto dw_blocked = 0x14D082595;  // bool
@@ -69,6 +77,9 @@ namespace coop_offline
 			utils::hook::set<std::uint8_t>(lobby_session_dw_query + 1, 0x73);
 
 			console::info("[coop] Lobby-Sitzung ohne Demonware aktiviert\n");
+
+			// jne -> jmp: kein COOP_HOSTTIMEOUT, wenn Demonware die Sitzung nicht bestaetigt
+			utils::hook::set<std::uint8_t>(lobby_host_timeout_check, 0xEB);
 			console::info("[coop] Online-Pruefungen fuer den Koop ueberbrueckt\n");
 
 			command::add("coop_status", []()
