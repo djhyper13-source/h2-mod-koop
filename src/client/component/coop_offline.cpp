@@ -5,6 +5,8 @@
 
 #include "command.hpp"
 #include "console.hpp"
+#include "game/dvars.hpp"
+#include "scheduler.hpp"
 
 #include <utils/hook.hpp>
 
@@ -38,6 +40,16 @@
 //                nach 12 s (0x2EE0 ms) nicht gesetzt ist -> COOP_HOSTTIMEOUT
 //   0x1403DA80F  jne 0x1403DA84A (75 39) -> jmp (EB 39): Timeout ueberspringen
 //
+// Stufe 4 (nach Test: Musik aus, sonst passiert nichts):
+//   startPrivateListen endet mit UI_SetActiveMenu(0, 12) (0x1405F4230).
+//   Menue 12 oeffnet die LUI-Seite "coop_lobby" (0x1405F4855). Diese Seite gibt es in
+//   MW2CR nicht mehr -> nichts wird angezeigt. Die neue Seite liegt in
+//   ui_scripts/coop_lobby/__init__.lua. Damit sie den Status anzeigen kann,
+//   schreibt diese Komponente zwei Dvars:
+//     coop_lobby_active   1 = private Lobby laeuft (Byte 0x14CE072E4)
+//     coop_lobby_members  Anzahl Lobby-Mitglieder (0x1405CDBC0 auf Sitzung 0x142049418)
+//   coopLaunch (0x1403D3F70) setzt nur das Start-Flag 0x142049407, wenn die Lobby laeuft.
+//
 // Stufe 1 patcht nur die beiden "Online gesperrt / warte auf Dienst"-Pruefungen.
 // Live_IsUserSignedInToDemonware bleibt unveraendert (22 Aufrufer), damit das Spiel
 // keine echten Demonware-Anfragen startet.
@@ -55,6 +67,35 @@ namespace coop_offline
 
 		constexpr auto dw_status = 0x14D082584;   // int, 7 = verbunden
 		constexpr auto dw_blocked = 0x14D082595;  // bool
+
+		constexpr auto ui_set_active_menu = 0x1405F4230;   // (localClient, menu)
+		constexpr auto ui_menu_coop_lobby = 12;
+		constexpr auto lobby_session_ptr = 0x142049418;    // Zeiger auf Lobby-Sitzung
+		constexpr auto lobby_member_count = 0x1405CDBC0;   // int(session)
+		constexpr auto private_listen_active = 0x14CE072E4; // bool
+
+		game::dvar_t* coop_lobby_active = nullptr;
+		game::dvar_t* coop_lobby_members = nullptr;
+
+		void update_lobby_dvars()
+		{
+			if (!coop_lobby_active || !coop_lobby_members)
+			{
+				return;
+			}
+
+			const auto active = *reinterpret_cast<std::uint8_t*>(private_listen_active) != 0;
+			auto members = 0;
+
+			const auto session = *reinterpret_cast<std::uint8_t**>(lobby_session_ptr);
+			if (active && session && session[0x10])
+			{
+				members = utils::hook::invoke<int>(lobby_member_count, session);
+			}
+
+			coop_lobby_active->current.enabled = active;
+			coop_lobby_members->current.integer = members;
+		}
 
 		void patch_return_zero(const size_t address)
 		{
@@ -82,11 +123,29 @@ namespace coop_offline
 			utils::hook::set<std::uint8_t>(lobby_host_timeout_check, 0xEB);
 			console::info("[coop] Online-Pruefungen fuer den Koop ueberbrueckt\n");
 
+			coop_lobby_active = dvars::register_bool("coop_lobby_active", false, 0,
+				"Koop: private Lobby laeuft (nur lesen)");
+			coop_lobby_members = dvars::register_int("coop_lobby_members", 0, 0, 16, 0,
+				"Koop: Anzahl Lobby-Mitglieder (nur lesen)");
+
+			scheduler::loop(update_lobby_dvars, scheduler::pipeline::main, 250ms);
+
 			command::add("coop_status", []()
 			{
 				const auto status = *reinterpret_cast<int*>(dw_status);
 				const auto blocked = *reinterpret_cast<std::uint8_t*>(dw_blocked);
 				console::info("[coop] Demonware-Status: %d (7 = verbunden), gesperrt: %d\n", status, blocked);
+
+				update_lobby_dvars();
+				console::info("[coop] Lobby aktiv: %d, Mitglieder: %d\n",
+					coop_lobby_active ? coop_lobby_active->current.enabled : 0,
+					coop_lobby_members ? coop_lobby_members->current.integer : 0);
+			});
+
+			// Lobby-Seite erneut oeffnen, falls sie geschlossen wurde
+			command::add("coop_lobby", []()
+			{
+				utils::hook::invoke<void>(ui_set_active_menu, 0, ui_menu_coop_lobby);
 			});
 
 			command::add("coop_host", []()
