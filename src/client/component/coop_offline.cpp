@@ -10,7 +10,7 @@
 
 #include <utils/hook.hpp>
 
-// coop_offline: Stufe 1 fuer den Koop-Fork (h2-mod-koop)
+// coop_offline: Stufe 5 fuer den Koop-Fork (h2-mod-koop)
 //
 // Problem: startPrivateListen bricht mit "Dienst nicht verfuegbar / Fehlercode 26" ab,
 // weil h2-mod den Battle.net-Dienst abschaltet und das Spiel dadurch nie bei
@@ -49,6 +49,14 @@
 //     coop_lobby_active   1 = private Lobby laeuft (Byte 0x14CE072E4)
 //     coop_lobby_members  Anzahl Lobby-Mitglieder (0x1405CDBC0 auf Sitzung 0x142049418)
 //   coopLaunch (0x1403D3F70) setzt nur das Start-Flag 0x142049407, wenn die Lobby laeuft.
+//
+// Stufe 5 (nach Test: Musik aus, endloses Laden):
+//   Menue 12 (0x1405F4816) ruft an 0x1405F4863 Menus_OpenByName(uiContext, "coop_lobby")
+//   (0x140603770) auf - das ist das ALTE Menuesystem (menudef), nicht LUI. Laut
+//   flowmanager.lua (openOldMenu) wird LUI dabei abgeschaltet (SetLuiInUse false).
+//   Ein altes Menue "coop_lobby" gibt es nicht -> leerer Bildschirm, keine Eingabe.
+//   Fix: beide Aufrufe (0x1405F4863 "coop_lobby", 0x1405F4889 "error_popmenu_lobby")
+//   auf open_old_menu_stub umbiegen, der stattdessen die LUI-Seite oeffnet.
 //
 // Stufe 1 patcht nur die beiden "Online gesperrt / warte auf Dienst"-Pruefungen.
 // Live_IsUserSignedInToDemonware bleibt unveraendert (22 Aufrufer), damit das Spiel
@@ -97,6 +105,22 @@ namespace coop_offline
 			coop_lobby_members->current.integer = members;
 		}
 
+		constexpr auto menu12_open_coop_lobby = 0x1405F4863;     // call Menus_OpenByName
+		constexpr auto menu12_open_error_popmenu = 0x1405F4889;  // call Menus_OpenByName
+
+		void open_old_menu_stub(void* /*ui_context*/, const char* name)
+		{
+			if (name && name == "coop_lobby"s)
+			{
+				console::info("[coop] Oeffne LUI-Seite coop_lobby\n");
+				game::LUI_OpenMenu(0, "coop_lobby", 0, 0, 0);
+				return;
+			}
+
+			// error_popmenu_lobby gibt es als altes Menue ebenfalls nicht
+			console::info("[coop] Altes Menue '%s' uebersprungen\n", name ? name : "?");
+		}
+
 		void patch_return_zero(const size_t address)
 		{
 			// xor eax, eax ; ret
@@ -123,6 +147,10 @@ namespace coop_offline
 			utils::hook::set<std::uint8_t>(lobby_host_timeout_check, 0xEB);
 			console::info("[coop] Online-Pruefungen fuer den Koop ueberbrueckt\n");
 
+			// Menue 12: statt altem menudef "coop_lobby" die LUI-Seite oeffnen
+			utils::hook::call(menu12_open_coop_lobby, open_old_menu_stub);
+			utils::hook::call(menu12_open_error_popmenu, open_old_menu_stub);
+
 			coop_lobby_active = dvars::register_bool("coop_lobby_active", false, 0,
 				"Koop: private Lobby laeuft (nur lesen)");
 			coop_lobby_members = dvars::register_int("coop_lobby_members", 0, 0, 16, 0,
@@ -145,7 +173,7 @@ namespace coop_offline
 			// Lobby-Seite erneut oeffnen, falls sie geschlossen wurde
 			command::add("coop_lobby", []()
 			{
-				utils::hook::invoke<void>(ui_set_active_menu, 0, ui_menu_coop_lobby);
+				game::LUI_OpenMenu(0, "coop_lobby", 0, 0, 0);
 			});
 
 			command::add("coop_host", []()
