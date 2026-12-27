@@ -9,58 +9,36 @@
 #include "scheduler.hpp"
 
 #include <utils/hook.hpp>
+#include <utils/string.hpp>
 
-// coop_offline: Stufe 5 fuer den Koop-Fork (h2-mod-koop)
+// coop_offline: Stufe 6 fuer den Koop-Fork (h2-mod-koop)
 //
-// Problem: startPrivateListen bricht mit "Dienst nicht verfuegbar / Fehlercode 26" ab,
-// weil h2-mod den Battle.net-Dienst abschaltet und das Spiel dadurch nie bei
-// Demonware angemeldet ist.
+// Stufe 1-5: Demonware-Pruefungen, Lobby-Sitzung und Menue 12 ueberbrueckt (siehe unten).
 //
-// Gefundene Kette im MW2CR-Dump (gleicher Build wie h2-mod develop 1bba393):
-//   0x1406F95F0  Live_IsUserSignedInToDemonware(controller)
-//                -> true nur wenn Status [0x14D082584] == 7 und [0x14D082595] == 0
-//   0x140632B00  Live_IsWaitingForOnlineServices(controller) = !SignedIn
-//   0x140705CD0  Live_IsOnlineBlocked(controller)  -> 1 = "offline"
-//   0x140631C70  Live_UserCanPlayOnline(controller, int* reason)
-//                -> ruft 0x140705CD0, bei 1: reason = 9, return false
-//   0x1403D6ED0  startPrivateListen-Logik: bei false -> 0x1407059E0(controller, 9, 1, 0)
-//   0x1407059E0  Fehler-Popup, reason 9 -> 0x1406065F0 -> "Dienst nicht verfuegbar"
+// Stufe 6 (nach Test: Beitritt wird nicht angezeigt, Status springt auf 0/2,
+// Disconnect-Sound):
+//   Die eingebaute Koop-Lobby der Engine kann in MW2CR keinen zweiten Spieler aufnehmen:
+//   0x140632770  Live_GetXuid      -> "xor eax, eax; ret", jeder Spieler hat XUID 0
+//   0x1406AF340  coopConnect (Host) -> Client-XUID == Host-XUID -> "coopReject COOP_WRONGSTATE"
+//   0x1405CDBC0  Mitgliederzahl     -> prueft nur Platz 0 (Lobby fuer 1 Spieler kompiliert)
+//   0x1405CDFB0 / 0x1405CE3C0       -> Schleifen ueber genau 1 Platz; Platz 1 laege bei
+//                                      Sitzung+0x98 mitten in anderen Daten
+//   Darum nutzt die Koop-Lobby jetzt eine eigene, kleine UDP-Verbindung (Port 28970)
+//   statt startPrivateListen. Sie kuemmert sich um Beitritt, Spielerliste (Name, Level,
+//   Bereit), Map- und Wellen-Abgleich, Verbindungsueberwachung und den gemeinsamen Start.
 //
-// Stufe 2 (nach Test: "Error: XBOXLIVE_LIVEERROR"):
-//   0x1405CE7B0  Lobby-Sitzung anlegen (wird pro Lobby-Slot aufgerufen)
-//     0x1405CE80D  call 0x1406FDEE0  -> fragt den Demonware-Lobbydienst; ohne DW = Fehler
-//     0x1405CE8E7  -> "XBOXLIVE_LIVEERROR"
-//     0x1405CE882  Erfolgszweig: Sitzung lokal anlegen (Weg, den das Spiel ohne DW-Objekt
-//                  ueber den stillgelegten Check 0x1407058A0 nehmen wuerde)
-//   Patch: an 0x1405CE80D direkt in den Erfolgszweig springen (EB 73 = jmp +0x73).
+// Befehle:  coop_host | coop_join <ip[:port]> | coop_leave | coop_start | coop_status
+// Dvars, die die Lobby (coop_lobby.lua) liest:
+//   coop_state  0 aus, 1 Host wartet, 2 Host + Partner, 3 verbinde, 4 verbunden, 5 Fehler, 6 Start
+//   coop_message, coop_local_ip, coop_bound_port, coop_partner_name, coop_partner_level,
+//   coop_partner_ready, coop_partner_mapok, coop_lobby_map, coop_lobby_wave, coop_start_map
+// Dvars, die die Lobby schreibt:
+//   coop_my_name, coop_my_level, coop_my_ready, coop_my_mapok, coop_lobby_map/-wave (nur Host)
 //
-// Stufe 3 (nach Test: "COOP_HOSTTIMEOUT"):
-//   0x1403DA790  Lobby-Frame: wenn coop_matching_type_search (Dvar 0x141EACF80) aus ist,
-//                die Sitzung aktiv ist, aber [sitzung+0x68] (von Demonware bestaetigt)
-//                nach 12 s (0x2EE0 ms) nicht gesetzt ist -> COOP_HOSTTIMEOUT
-//   0x1403DA80F  jne 0x1403DA84A (75 39) -> jmp (EB 39): Timeout ueberspringen
-//
-// Stufe 4 (nach Test: Musik aus, sonst passiert nichts):
-//   startPrivateListen endet mit UI_SetActiveMenu(0, 12) (0x1405F4230).
-//   Menue 12 oeffnet die LUI-Seite "coop_lobby" (0x1405F4855). Diese Seite gibt es in
-//   MW2CR nicht mehr -> nichts wird angezeigt. Die neue Seite liegt in
-//   ui_scripts/coop_lobby/__init__.lua. Damit sie den Status anzeigen kann,
-//   schreibt diese Komponente zwei Dvars:
-//     coop_lobby_active   1 = private Lobby laeuft (Byte 0x14CE072E4)
-//     coop_lobby_members  Anzahl Lobby-Mitglieder (0x1405CDBC0 auf Sitzung 0x142049418)
-//   coopLaunch (0x1403D3F70) setzt nur das Start-Flag 0x142049407, wenn die Lobby laeuft.
-//
-// Stufe 5 (nach Test: Musik aus, endloses Laden):
-//   Menue 12 (0x1405F4816) ruft an 0x1405F4863 Menus_OpenByName(uiContext, "coop_lobby")
-//   (0x140603770) auf - das ist das ALTE Menuesystem (menudef), nicht LUI. Laut
-//   flowmanager.lua (openOldMenu) wird LUI dabei abgeschaltet (SetLuiInUse false).
-//   Ein altes Menue "coop_lobby" gibt es nicht -> leerer Bildschirm, keine Eingabe.
-//   Fix: beide Aufrufe (0x1405F4863 "coop_lobby", 0x1405F4889 "error_popmenu_lobby")
-//   auf open_old_menu_stub umbiegen, der stattdessen die LUI-Seite oeffnet.
-//
-// Stufe 1 patcht nur die beiden "Online gesperrt / warte auf Dienst"-Pruefungen.
-// Live_IsUserSignedInToDemonware bleibt unveraendert (22 Aufrufer), damit das Spiel
-// keine echten Demonware-Anfragen startet.
+// ---- Stufe 1-5 (unveraendert) ----
+//   0x140705CD0 Live_IsOnlineBlocked / 0x140632B00 Live_IsWaitingForOnlineServices -> 0
+//   0x1405CE80D Lobby-Sitzung ohne Demonware, 0x1403DA80F kein COOP_HOSTTIMEOUT
+//   0x1405F4863 / 0x1405F4889 Menue 12 -> LUI-Seite coop_lobby statt altem menudef
 
 namespace coop_offline
 {
@@ -68,64 +46,870 @@ namespace coop_offline
 	{
 		constexpr auto live_is_online_blocked = 0x140705CD0;
 		constexpr auto live_is_waiting_for_online_services = 0x140632B00;
-
 		constexpr auto lobby_session_dw_query = 0x1405CE80D;
-
 		constexpr auto lobby_host_timeout_check = 0x1403DA80F;
-
-		constexpr auto dw_status = 0x14D082584;   // int, 7 = verbunden
-		constexpr auto dw_blocked = 0x14D082595;  // bool
-
-		constexpr auto ui_set_active_menu = 0x1405F4230;   // (localClient, menu)
-		constexpr auto ui_menu_coop_lobby = 12;
-		constexpr auto lobby_session_ptr = 0x142049418;    // Zeiger auf Lobby-Sitzung
-		constexpr auto lobby_member_count = 0x1405CDBC0;   // int(session)
-		constexpr auto private_listen_active = 0x14CE072E4; // bool
-
-		game::dvar_t* coop_lobby_active = nullptr;
-		game::dvar_t* coop_lobby_members = nullptr;
-
-		void update_lobby_dvars()
-		{
-			if (!coop_lobby_active || !coop_lobby_members)
-			{
-				return;
-			}
-
-			const auto active = *reinterpret_cast<std::uint8_t*>(private_listen_active) != 0;
-			auto members = 0;
-
-			const auto session = *reinterpret_cast<std::uint8_t**>(lobby_session_ptr);
-			if (active && session && session[0x10])
-			{
-				members = utils::hook::invoke<int>(lobby_member_count, session);
-			}
-
-			coop_lobby_active->current.enabled = active;
-			coop_lobby_members->current.integer = members;
-		}
-
-		constexpr auto menu12_open_coop_lobby = 0x1405F4863;     // call Menus_OpenByName
-		constexpr auto menu12_open_error_popmenu = 0x1405F4889;  // call Menus_OpenByName
+		constexpr auto menu12_open_coop_lobby = 0x1405F4863;
+		constexpr auto menu12_open_error_popmenu = 0x1405F4889;
 
 		void open_old_menu_stub(void* /*ui_context*/, const char* name)
 		{
 			if (name && name == "coop_lobby"s)
 			{
-				console::info("[coop] Oeffne LUI-Seite coop_lobby\n");
 				game::LUI_OpenMenu(0, "coop_lobby", 0, 0, 0);
 				return;
 			}
 
-			// error_popmenu_lobby gibt es als altes Menue ebenfalls nicht
 			console::info("[coop] Altes Menue '%s' uebersprungen\n", name ? name : "?");
 		}
 
 		void patch_return_zero(const size_t address)
 		{
-			// xor eax, eax ; ret
-			const std::uint8_t code[] = {0x31, 0xC0, 0xC3};
+			const std::uint8_t code[] = {0x31, 0xC0, 0xC3}; // xor eax, eax ; ret
 			utils::hook::copy(address, code, sizeof(code));
+		}
+
+		// ------------------------------------------------------------------
+		// Eigene Koop-Lobby ueber UDP
+		// ------------------------------------------------------------------
+
+		using steady = std::chrono::steady_clock;
+
+		constexpr auto protocol_tag = "H2COOP1";
+		constexpr auto default_port = 28970;
+		constexpr auto port_tries = 5;
+		constexpr auto partner_timeout = std::chrono::seconds(8);
+		constexpr auto connect_timeout = std::chrono::seconds(10);
+		constexpr auto start_timeout = std::chrono::seconds(4);
+		constexpr auto state_interval = std::chrono::milliseconds(500);
+		constexpr auto hello_interval = std::chrono::milliseconds(1000);
+		constexpr auto start_interval = std::chrono::milliseconds(250);
+
+		enum lobby_state
+		{
+			state_idle = 0,
+			state_host_waiting = 1,
+			state_host_full = 2,
+			state_connecting = 3,
+			state_connected = 4,
+			state_failed = 5,
+			state_starting = 6,
+		};
+
+		struct
+		{
+			game::dvar_t* state;
+			game::dvar_t* message;
+			game::dvar_t* port;
+			game::dvar_t* bound_port;
+			game::dvar_t* local_ip;
+			game::dvar_t* partner_name;
+			game::dvar_t* partner_level;
+			game::dvar_t* partner_ready;
+			game::dvar_t* partner_mapok;
+			game::dvar_t* lobby_map;
+			game::dvar_t* lobby_wave;
+			game::dvar_t* start_map;
+			game::dvar_t* my_name;
+			game::dvar_t* my_level;
+			game::dvar_t* my_ready;
+			game::dvar_t* my_mapok;
+			game::dvar_t* last_ip;
+		} dv{};
+
+		SOCKET sock = INVALID_SOCKET;
+		lobby_state state = state_idle;
+		bool is_host = false;
+
+		sockaddr_in partner{};
+		bool has_partner = false;
+
+		steady::time_point last_recv{};
+		steady::time_point last_state_sent{};
+		steady::time_point last_hello{};
+		steady::time_point last_start_sent{};
+		steady::time_point phase_started{};
+
+		bool wsa_ready = false;
+
+		// ---------- Dvar-Helfer ----------
+
+		void set_string(game::dvar_t* dvar, const std::string& value)
+		{
+			if (!dvar)
+			{
+				return;
+			}
+
+			const auto* current = dvar->current.string;
+			if (current && value == current)
+			{
+				return;
+			}
+
+			game::Dvar_SetString(dvar, value.data());
+		}
+
+		std::string get_string(game::dvar_t* dvar)
+		{
+			if (!dvar || !dvar->current.string)
+			{
+				return {};
+			}
+
+			return dvar->current.string;
+		}
+
+		void set_int(game::dvar_t* dvar, const int value)
+		{
+			if (dvar)
+			{
+				dvar->current.integer = value;
+			}
+		}
+
+		int get_int(game::dvar_t* dvar)
+		{
+			return dvar ? dvar->current.integer : 0;
+		}
+
+		void set_bool(game::dvar_t* dvar, const bool value)
+		{
+			if (dvar)
+			{
+				dvar->current.enabled = value;
+			}
+		}
+
+		bool get_bool(game::dvar_t* dvar)
+		{
+			return dvar ? dvar->current.enabled : false;
+		}
+
+		void set_state(const lobby_state new_state)
+		{
+			state = new_state;
+			set_int(dv.state, static_cast<int>(new_state));
+		}
+
+		void set_message(const std::string& text)
+		{
+			set_string(dv.message, text);
+			if (!text.empty())
+			{
+				console::info("[coop] %s\n", text.data());
+			}
+		}
+
+		void clear_partner()
+		{
+			has_partner = false;
+			partner = {};
+			set_string(dv.partner_name, "");
+			set_int(dv.partner_level, 0);
+			set_bool(dv.partner_ready, false);
+			set_bool(dv.partner_mapok, false);
+		}
+
+		// ---------- Text-Helfer ----------
+
+		std::string clean_field(const std::string& input, const size_t max_len)
+		{
+			std::string out;
+			for (const auto c : input)
+			{
+				if (out.size() >= max_len)
+				{
+					break;
+				}
+
+				const auto uc = static_cast<unsigned char>(c);
+				if (c == '|' || uc < 0x20 || uc == 0x7F)
+				{
+					continue;
+				}
+
+				// Farbcodes ^1..^9 entfernen waere moeglich, Name bleibt aber wie im Spiel
+				out.push_back(c);
+			}
+
+			return out;
+		}
+
+		std::vector<std::string> split(const std::string& text)
+		{
+			std::vector<std::string> parts;
+			std::string current;
+			for (const auto c : text)
+			{
+				if (c == '|')
+				{
+					parts.push_back(current);
+					current.clear();
+				}
+				else
+				{
+					current.push_back(c);
+				}
+			}
+
+			parts.push_back(current);
+			return parts;
+		}
+
+		int to_int(const std::string& text, const int fallback = 0)
+		{
+			try
+			{
+				return std::stoi(text);
+			}
+			catch (...)
+			{
+				return fallback;
+			}
+		}
+
+		std::string addr_to_string(const sockaddr_in& addr)
+		{
+			char buffer[INET_ADDRSTRLEN]{};
+			inet_ntop(AF_INET, &addr.sin_addr, buffer, sizeof(buffer));
+			return utils::string::va("%s:%d", buffer, ntohs(addr.sin_port));
+		}
+
+		bool same_addr(const sockaddr_in& a, const sockaddr_in& b)
+		{
+			return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
+		}
+
+		std::string my_name()
+		{
+			auto name = clean_field(get_string(dv.my_name), 32);
+			if (name.empty())
+			{
+				name = "Spieler";
+			}
+
+			return name;
+		}
+
+		std::string current_map()
+		{
+			return clean_field(get_string(dv.lobby_map), 64);
+		}
+
+		std::string current_wave()
+		{
+			auto wave = clean_field(get_string(dv.lobby_wave), 8);
+			return wave.empty() ? "1" : wave;
+		}
+
+		// ---------- Netzwerk ----------
+
+		bool init_wsa()
+		{
+			if (wsa_ready)
+			{
+				return true;
+			}
+
+			WSADATA data{};
+			if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+			{
+				return false;
+			}
+
+			wsa_ready = true;
+			return true;
+		}
+
+		void close_socket()
+		{
+			if (sock != INVALID_SOCKET)
+			{
+				closesocket(sock);
+				sock = INVALID_SOCKET;
+			}
+
+			set_int(dv.bound_port, 0);
+		}
+
+		bool open_socket(const int port, const bool try_next_ports)
+		{
+			close_socket();
+
+			if (!init_wsa())
+			{
+				set_message("Netzwerk konnte nicht gestartet werden (WSAStartup)");
+				return false;
+			}
+
+			const auto tries = try_next_ports ? port_tries : 1;
+			for (auto i = 0; i < tries; ++i)
+			{
+				const auto s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				if (s == INVALID_SOCKET)
+				{
+					set_message("UDP-Socket konnte nicht erstellt werden");
+					return false;
+				}
+
+				u_long non_blocking = 1;
+				ioctlsocket(s, FIONBIO, &non_blocking);
+
+				// Windows meldet sonst bei UDP "Verbindung zurueckgesetzt", wenn der
+				// Partner kurz weg ist (ICMP port unreachable)
+				BOOL report_reset = FALSE;
+				DWORD bytes = 0;
+				WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12), &report_reset, static_cast<DWORD>(sizeof(report_reset)),
+					nullptr, 0, &bytes, nullptr, nullptr);
+
+				sockaddr_in addr{};
+				addr.sin_family = AF_INET;
+				addr.sin_addr.s_addr = htonl(INADDR_ANY);
+				addr.sin_port = htons(static_cast<u_short>(port == 0 ? 0 : port + i));
+
+				if (bind(s, reinterpret_cast<sockaddr*>(&addr), static_cast<int>(sizeof(addr))) == 0)
+				{
+					sockaddr_in bound{};
+					int len = static_cast<int>(sizeof(bound));
+					getsockname(s, reinterpret_cast<sockaddr*>(&bound), &len);
+
+					sock = s;
+					set_int(dv.bound_port, ntohs(bound.sin_port));
+					return true;
+				}
+
+				closesocket(s);
+			}
+
+			set_message(utils::string::va("Port %d-%d ist belegt", port, port + tries - 1));
+			return false;
+		}
+
+		void send_text(const sockaddr_in& to, const std::string& text)
+		{
+			if (sock == INVALID_SOCKET)
+			{
+				return;
+			}
+
+			const auto packet = std::string(protocol_tag) + "|" + text;
+			sendto(sock, packet.data(), static_cast<int>(packet.size()), 0,
+				reinterpret_cast<const sockaddr*>(&to), static_cast<int>(sizeof(to)));
+		}
+
+		std::string build_state_packet()
+		{
+			// STATE|level|ready|mapok|map|wave|name
+			return utils::string::va("STATE|%d|%d|%d|%s|%s|%s",
+				get_int(dv.my_level),
+				get_bool(dv.my_ready) ? 1 : 0,
+				is_host ? 1 : (get_bool(dv.my_mapok) ? 1 : 0),
+				current_map().data(),
+				current_wave().data(),
+				my_name().data());
+		}
+
+		void send_state()
+		{
+			if (!has_partner)
+			{
+				return;
+			}
+
+			send_text(partner, build_state_packet());
+			last_state_sent = steady::now();
+		}
+
+		std::string find_local_ip()
+		{
+			if (!init_wsa())
+			{
+				return "?";
+			}
+
+			char host[256]{};
+			if (gethostname(host, sizeof(host)) != 0)
+			{
+				return "?";
+			}
+
+			addrinfo hints{};
+			hints.ai_family = AF_INET;
+			hints.ai_socktype = SOCK_DGRAM;
+
+			addrinfo* result = nullptr;
+			if (getaddrinfo(host, nullptr, &hints, &result) != 0 || !result)
+			{
+				return "?";
+			}
+
+			std::string fallback;
+			std::string best;
+			for (auto* it = result; it; it = it->ai_next)
+			{
+				const auto* addr = reinterpret_cast<sockaddr_in*>(it->ai_addr);
+				const auto ip = ntohl(addr->sin_addr.s_addr);
+				if ((ip >> 24) == 127)
+				{
+					continue;
+				}
+
+				char buffer[INET_ADDRSTRLEN]{};
+				inet_ntop(AF_INET, &addr->sin_addr, buffer, sizeof(buffer));
+
+				const auto is_lan = (ip >> 24) == 10 || (ip >> 16) == 0xC0A8 ||
+					((ip >> 20) == 0xAC1); // 10.x, 192.168.x, 172.16-31.x
+				if (is_lan && best.empty())
+				{
+					best = buffer;
+				}
+				else if (fallback.empty())
+				{
+					fallback = buffer;
+				}
+			}
+
+			freeaddrinfo(result);
+
+			if (!best.empty())
+			{
+				return best;
+			}
+
+			return fallback.empty() ? "?" : fallback;
+		}
+
+		bool resolve(const std::string& input, sockaddr_in& out)
+		{
+			auto host = input;
+			auto port = get_int(dv.port);
+			if (port <= 0)
+			{
+				port = default_port;
+			}
+
+			const auto colon = input.find(':');
+			if (colon != std::string::npos)
+			{
+				host = input.substr(0, colon);
+				port = to_int(input.substr(colon + 1), port);
+			}
+
+			if (host.empty() || port <= 0 || port > 65535)
+			{
+				return false;
+			}
+
+			out = {};
+			out.sin_family = AF_INET;
+			out.sin_port = htons(static_cast<u_short>(port));
+
+			if (inet_pton(AF_INET, host.data(), &out.sin_addr) == 1)
+			{
+				return true;
+			}
+
+			addrinfo hints{};
+			hints.ai_family = AF_INET;
+			hints.ai_socktype = SOCK_DGRAM;
+			addrinfo* result = nullptr;
+			if (getaddrinfo(host.data(), nullptr, &hints, &result) != 0 || !result)
+			{
+				return false;
+			}
+
+			out.sin_addr = reinterpret_cast<sockaddr_in*>(result->ai_addr)->sin_addr;
+			freeaddrinfo(result);
+			return true;
+		}
+
+		// ---------- Lobby-Aktionen ----------
+
+		void leave_lobby(const bool notify_partner)
+		{
+			if (notify_partner && has_partner)
+			{
+				send_text(partner, "BYE");
+				send_text(partner, "BYE");
+			}
+
+			close_socket();
+			clear_partner();
+			is_host = false;
+			set_bool(dv.my_ready, false);
+			set_state(state_idle);
+		}
+
+		void host_lobby()
+		{
+			leave_lobby(true);
+
+			auto port = get_int(dv.port);
+			if (port <= 0)
+			{
+				port = default_port;
+			}
+
+			if (!open_socket(port, true))
+			{
+				set_state(state_failed);
+				return;
+			}
+
+			is_host = true;
+			set_string(dv.local_ip, find_local_ip());
+			set_state(state_host_waiting);
+			set_message(utils::string::va("Lobby offen: %s:%d", get_string(dv.local_ip).data(),
+				get_int(dv.bound_port)));
+		}
+
+		void join_lobby(const std::string& target)
+		{
+			leave_lobby(true);
+
+			sockaddr_in addr{};
+			if (!resolve(target, addr))
+			{
+				set_state(state_failed);
+				set_message("Ungueltige Adresse: " + target);
+				return;
+			}
+
+			if (!open_socket(0, false))
+			{
+				set_state(state_failed);
+				return;
+			}
+
+			is_host = false;
+			partner = addr;
+			has_partner = false; // erst nach WELCOME
+			set_string(dv.local_ip, find_local_ip());
+			set_string(dv.lobby_map, "");
+			set_string(dv.start_map, "");
+			phase_started = steady::now();
+			last_hello = {};
+			set_string(dv.last_ip, target);
+			set_state(state_connecting);
+			set_message("Verbinde mit " + addr_to_string(addr) + " ...");
+		}
+
+		void request_start()
+		{
+			if (!is_host || state != state_host_full || !has_partner)
+			{
+				set_message("Start nur als Host mit verbundenem Partner moeglich");
+				return;
+			}
+
+			if (current_map().empty())
+			{
+				set_message("Keine Map gewaehlt");
+				return;
+			}
+
+			if (!get_bool(dv.partner_mapok))
+			{
+				set_message("Dem Partner fehlt die Map " + current_map());
+				return;
+			}
+
+			if (!get_bool(dv.partner_ready))
+			{
+				set_message("Partner ist noch nicht bereit");
+				return;
+			}
+
+			phase_started = steady::now();
+			last_start_sent = {};
+			set_state(state_starting);
+			set_message("Starte " + current_map() + " ...");
+		}
+
+		void finish_start(const std::string& map, const std::string& wave)
+		{
+			set_string(dv.lobby_map, map);
+			set_string(dv.lobby_wave, wave);
+			set_string(dv.start_map, map); // coop_lobby.lua laedt die Map
+			close_socket();
+			clear_partner();
+			is_host = false;
+			set_bool(dv.my_ready, false);
+			set_state(state_idle);
+			set_message("Map " + map + " wird geladen");
+		}
+
+		// ---------- Pakete ----------
+
+		void apply_partner_state(const std::vector<std::string>& p, const size_t first)
+		{
+			// level|ready|mapok|map|wave|name ab Index first
+			if (p.size() < first + 6)
+			{
+				return;
+			}
+
+			set_int(dv.partner_level, to_int(p[first]));
+			set_bool(dv.partner_ready, p[first + 1] == "1");
+			set_bool(dv.partner_mapok, p[first + 2] == "1");
+			set_string(dv.partner_name, clean_field(p[first + 5], 32));
+
+			if (!is_host)
+			{
+				// Map und Welle kommen immer vom Host
+				set_string(dv.lobby_map, clean_field(p[first + 3], 64));
+				set_string(dv.lobby_wave, clean_field(p[first + 4], 8));
+			}
+		}
+
+		void handle_host_packet(const sockaddr_in& from, const std::vector<std::string>& p)
+		{
+			const auto& type = p[1];
+			const auto from_partner = has_partner && same_addr(from, partner);
+
+			if (type == "HELLO")
+			{
+				if (has_partner && !from_partner)
+				{
+					send_text(from, "FULL");
+					return;
+				}
+
+				const auto is_new = !has_partner;
+				partner = from;
+				has_partner = true;
+				last_recv = steady::now();
+
+				// HELLO|level|ready|mapok|map|wave|name
+				apply_partner_state(p, 2);
+				set_state(state_host_full);
+
+				send_text(partner, "WELCOME");
+				send_state();
+
+				if (is_new)
+				{
+					set_message(get_string(dv.partner_name) + " ist beigetreten (" + addr_to_string(from) + ")");
+				}
+				return;
+			}
+
+			if (!from_partner)
+			{
+				return;
+			}
+
+			last_recv = steady::now();
+
+			if (type == "STATE")
+			{
+				apply_partner_state(p, 2);
+			}
+			else if (type == "BYE")
+			{
+				const auto name = get_string(dv.partner_name);
+				clear_partner();
+				set_state(state_host_waiting);
+				set_message(name + " hat die Lobby verlassen");
+			}
+			else if (type == "STARTACK" && state == state_starting)
+			{
+				finish_start(current_map(), current_wave());
+			}
+		}
+
+		void handle_client_packet(const sockaddr_in& from, const std::vector<std::string>& p)
+		{
+			if (!same_addr(from, partner))
+			{
+				return;
+			}
+
+			const auto& type = p[1];
+			last_recv = steady::now();
+
+			if (type == "WELCOME")
+			{
+				if (state == state_connecting)
+				{
+					has_partner = true;
+					set_state(state_connected);
+					set_message("Mit Host verbunden");
+					send_state();
+				}
+			}
+			else if (type == "FULL")
+			{
+				leave_lobby(false);
+				set_state(state_failed);
+				set_message("Die Lobby ist voll (2/2)");
+			}
+			else if (type == "STATE" && has_partner)
+			{
+				apply_partner_state(p, 2);
+			}
+			else if (type == "BYE")
+			{
+				leave_lobby(false);
+				set_state(state_failed);
+				set_message("Der Host hat die Lobby geschlossen");
+			}
+			else if (type == "START" && has_partner && p.size() >= 4)
+			{
+				// START|map|wave
+				const auto map = clean_field(p[2], 64);
+				const auto wave = clean_field(p[3], 8);
+				for (auto i = 0; i < 3; ++i)
+				{
+					send_text(partner, "STARTACK");
+				}
+
+				finish_start(map, wave.empty() ? "1" : wave);
+			}
+		}
+
+		void receive_packets()
+		{
+			char buffer[1024];
+			for (auto i = 0; i < 64 && sock != INVALID_SOCKET; ++i)
+			{
+				sockaddr_in from{};
+				int from_len = static_cast<int>(sizeof(from));
+				const auto len = recvfrom(sock, buffer, static_cast<int>(sizeof(buffer) - 1), 0,
+					reinterpret_cast<sockaddr*>(&from), &from_len);
+
+				if (len == SOCKET_ERROR)
+				{
+					const auto error = WSAGetLastError();
+					if (error == WSAEWOULDBLOCK)
+					{
+						break;
+					}
+
+					continue; // z.B. WSAECONNRESET / WSAEMSGSIZE: Paket verwerfen
+				}
+
+				buffer[len] = 0;
+				const auto parts = split(std::string(buffer, static_cast<size_t>(len)));
+				if (parts.size() < 2 || parts[0] != protocol_tag)
+				{
+					continue;
+				}
+
+				if (is_host)
+				{
+					handle_host_packet(from, parts);
+				}
+				else
+				{
+					handle_client_packet(from, parts);
+				}
+			}
+		}
+
+		void lobby_frame()
+		{
+			if (sock == INVALID_SOCKET)
+			{
+				return;
+			}
+
+			receive_packets();
+
+			if (sock == INVALID_SOCKET)
+			{
+				return;
+			}
+
+			const auto now = steady::now();
+
+			if (state == state_connecting)
+			{
+				if (now - last_hello >= hello_interval)
+				{
+					// HELLO|level|ready|mapok|map|wave|name (Map/Welle leer, kommen vom Host)
+					send_text(partner, utils::string::va("HELLO|%d|%d|%d|||%s",
+						get_int(dv.my_level), get_bool(dv.my_ready) ? 1 : 0,
+						get_bool(dv.my_mapok) ? 1 : 0, my_name().data()));
+					last_hello = now;
+				}
+
+				if (now - phase_started >= connect_timeout)
+				{
+					const auto target = addr_to_string(partner);
+					leave_lobby(false);
+					set_state(state_failed);
+					set_message("Keine Antwort von " + target +
+						" - IP, Port und Firewall pruefen, Host muss die Lobby offen haben");
+				}
+				return;
+			}
+
+			if (!has_partner)
+			{
+				return;
+			}
+
+			if (now - last_recv >= partner_timeout)
+			{
+				const auto name = get_string(dv.partner_name);
+				if (is_host)
+				{
+					clear_partner();
+					set_state(state_host_waiting);
+					set_message("Verbindung zu " + name + " verloren");
+				}
+				else
+				{
+					leave_lobby(false);
+					set_state(state_failed);
+					set_message("Verbindung zum Host verloren");
+				}
+				return;
+			}
+
+			if (state == state_starting)
+			{
+				if (now - last_start_sent >= start_interval)
+				{
+					send_text(partner, "START|" + current_map() + "|" + current_wave());
+					last_start_sent = now;
+				}
+
+				if (now - phase_started >= start_timeout)
+				{
+					set_state(state_host_full);
+					set_message("Partner hat den Start nicht bestaetigt - nochmal versuchen");
+				}
+			}
+
+			if (now - last_state_sent >= state_interval)
+			{
+				send_state();
+			}
+		}
+
+		void register_dvars()
+		{
+			dv.state = dvars::register_int("coop_state", 0, 0, 10, 0, "Koop: Lobby-Status (nur lesen)");
+			dv.message = dvars::register_string("coop_message", "", 0, "Koop: letzte Meldung");
+			dv.port = dvars::register_int("coop_port", default_port, 1, 65535, game::DVAR_FLAG_SAVED,
+				"Koop: UDP-Port der Lobby");
+			dv.last_ip = dvars::register_string("coop_last_ip", "", game::DVAR_FLAG_SAVED,
+				"Koop: zuletzt benutzte Host-Adresse");
+			dv.bound_port = dvars::register_int("coop_bound_port", 0, 0, 65535, 0, "Koop: tatsaechlich benutzter Port");
+			dv.local_ip = dvars::register_string("coop_local_ip", "", 0, "Koop: eigene LAN-IP");
+			dv.partner_name = dvars::register_string("coop_partner_name", "", 0, "Koop: Name des Partners");
+			dv.partner_level = dvars::register_int("coop_partner_level", 0, 0, 1000, 0, "Koop: Level des Partners");
+			dv.partner_ready = dvars::register_bool("coop_partner_ready", false, 0, "Koop: Partner bereit");
+			dv.partner_mapok = dvars::register_bool("coop_partner_mapok", false, 0, "Koop: Partner hat die Map");
+			dv.lobby_map = dvars::register_string("coop_lobby_map", "", 0, "Koop: Map der Lobby");
+			dv.lobby_wave = dvars::register_string("coop_lobby_wave", "1", 0, "Koop: Startwelle der Lobby");
+			dv.start_map = dvars::register_string("coop_start_map", "", 0, "Koop: zu ladende Map (Startsignal)");
+			dv.my_name = dvars::register_string("coop_my_name", "", 0, "Koop: eigener Name");
+			dv.my_level = dvars::register_int("coop_my_level", 1, 0, 1000, 0, "Koop: eigenes Level");
+			dv.my_ready = dvars::register_bool("coop_my_ready", false, 0, "Koop: selbst bereit");
+			dv.my_mapok = dvars::register_bool("coop_my_mapok", false, 0, "Koop: Map installiert");
 		}
 	}
 
@@ -134,53 +918,74 @@ namespace coop_offline
 	public:
 		void post_unpack() override
 		{
+			// Stufe 1-5
 			patch_return_zero(live_is_online_blocked);
 			patch_return_zero(live_is_waiting_for_online_services);
-
-			// jmp short 0x1405CE882 (Lobby-Sitzung ohne Demonware anlegen)
 			utils::hook::set<std::uint8_t>(lobby_session_dw_query, 0xEB);
 			utils::hook::set<std::uint8_t>(lobby_session_dw_query + 1, 0x73);
-
-			console::info("[coop] Lobby-Sitzung ohne Demonware aktiviert\n");
-
-			// jne -> jmp: kein COOP_HOSTTIMEOUT, wenn Demonware die Sitzung nicht bestaetigt
 			utils::hook::set<std::uint8_t>(lobby_host_timeout_check, 0xEB);
-			console::info("[coop] Online-Pruefungen fuer den Koop ueberbrueckt\n");
-
-			// Menue 12: statt altem menudef "coop_lobby" die LUI-Seite oeffnen
 			utils::hook::call(menu12_open_coop_lobby, open_old_menu_stub);
 			utils::hook::call(menu12_open_error_popmenu, open_old_menu_stub);
 
-			coop_lobby_active = dvars::register_bool("coop_lobby_active", false, 0,
-				"Koop: private Lobby laeuft (nur lesen)");
-			coop_lobby_members = dvars::register_int("coop_lobby_members", 0, 0, 16, 0,
-				"Koop: Anzahl Lobby-Mitglieder (nur lesen)");
-
-			scheduler::loop(update_lobby_dvars, scheduler::pipeline::main, 250ms);
-
-			command::add("coop_status", []()
-			{
-				const auto status = *reinterpret_cast<int*>(dw_status);
-				const auto blocked = *reinterpret_cast<std::uint8_t*>(dw_blocked);
-				console::info("[coop] Demonware-Status: %d (7 = verbunden), gesperrt: %d\n", status, blocked);
-
-				update_lobby_dvars();
-				console::info("[coop] Lobby aktiv: %d, Mitglieder: %d\n",
-					coop_lobby_active ? coop_lobby_active->current.enabled : 0,
-					coop_lobby_members ? coop_lobby_members->current.integer : 0);
-			});
-
-			// Lobby-Seite erneut oeffnen, falls sie geschlossen wurde
-			command::add("coop_lobby", []()
-			{
-				game::LUI_OpenMenu(0, "coop_lobby", 0, 0, 0);
-			});
+			// Stufe 6
+			register_dvars();
+			scheduler::loop(lobby_frame, scheduler::pipeline::main, 50ms);
 
 			command::add("coop_host", []()
 			{
-				console::info("[coop] Starte private Lobby mit Listen-Server...\n");
-				command::execute("startPrivateListen", false);
+				host_lobby();
 			});
+
+			command::add("coop_join", [](const command::params& params)
+			{
+				if (params.size() < 2)
+				{
+					console::info("Benutzung: coop_join <ip[:port]>\n");
+					return;
+				}
+
+				join_lobby(params.join(1));
+			});
+
+			command::add("coop_leave", []()
+			{
+				leave_lobby(true);
+				set_message("");
+			});
+
+			command::add("coop_start", []()
+			{
+				request_start();
+			});
+
+			command::add("coop_status", []()
+			{
+				console::info("[coop] Status %d, Host %d, Port %d, IP %s\n", get_int(dv.state), is_host ? 1 : 0,
+					get_int(dv.bound_port), get_string(dv.local_ip).data());
+				console::info("[coop] Partner: %s (Level %d, bereit %d, Map da %d) %s\n",
+					get_string(dv.partner_name).data(), get_int(dv.partner_level),
+					get_bool(dv.partner_ready) ? 1 : 0, get_bool(dv.partner_mapok) ? 1 : 0,
+					has_partner ? addr_to_string(partner).data() : "-");
+				console::info("[coop] Map: %s, Welle %s, Meldung: %s\n", current_map().data(),
+					current_wave().data(), get_string(dv.message).data());
+			});
+
+			console::info("[coop] Koop-Lobby (Stufe 6) bereit\n");
+		}
+
+		void pre_destroy() override
+		{
+			// beim Beenden nur noch den Partner informieren, keine Dvars mehr anfassen
+			if (has_partner)
+			{
+				send_text(partner, "BYE");
+			}
+
+			if (sock != INVALID_SOCKET)
+			{
+				closesocket(sock);
+				sock = INVALID_SOCKET;
+			}
 		}
 	};
 }
