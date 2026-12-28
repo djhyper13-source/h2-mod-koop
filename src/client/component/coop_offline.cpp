@@ -11,7 +11,9 @@
 #include <utils/hook.hpp>
 #include <utils/string.hpp>
 
-// coop_offline: Stufe 6 fuer den Koop-Fork (h2-mod-koop)
+// coop_offline: Stufe 6.1 fuer den Koop-Fork (h2-mod-koop)
+// 6.1: Text-Dvars ueber Dvar_SetCommand setzen (Dvar_SetString braucht 3 Werte)
+// 6.2: Dvars erst im ersten Frame registrieren (Absturz direkt beim Spielstart)
 //
 // Stufe 1-5: Demonware-Pruefungen, Lobby-Sitzung und Menue 12 ueberbrueckt (siehe unten).
 //
@@ -146,7 +148,11 @@ namespace coop_offline
 				return;
 			}
 
-			game::Dvar_SetString(dvar, value.data());
+			// NICHT game::Dvar_SetString (0x14061ABF0) benutzen: die Funktion erwartet in
+			// MW2CR 3 Werte (dvar, text, quelle). Mit nur 2 steht Muell als "quelle" in r8
+			// -> Absturz 0xC0000005 beim Starten der Map (Stufe 6, Version 1).
+			// Dvar_SetCommand nutzt h2-mod selbst (command.cpp) und ist sicher.
+			game::Dvar_SetCommand(dvar->hash, "", value.data());
 		}
 
 		std::string get_string(game::dvar_t* dvar)
@@ -542,6 +548,12 @@ namespace coop_offline
 
 		void host_lobby()
 		{
+			if (!dv.state)
+			{
+				console::info("[coop] Spiel noch nicht fertig geladen\n");
+				return;
+			}
+
 			leave_lobby(true);
 
 			auto port = get_int(dv.port);
@@ -565,6 +577,12 @@ namespace coop_offline
 
 		void join_lobby(const std::string& target)
 		{
+			if (!dv.state)
+			{
+				console::info("[coop] Spiel noch nicht fertig geladen\n");
+				return;
+			}
+
 			leave_lobby(true);
 
 			sockaddr_in addr{};
@@ -928,8 +946,13 @@ namespace coop_offline
 			utils::hook::call(menu12_open_error_popmenu, open_old_menu_stub);
 
 			// Stufe 6
-			register_dvars();
-			scheduler::loop(lobby_frame, scheduler::pipeline::main, 50ms);
+			// Dvars erst im ersten Frame anlegen (wie loadscreen.cpp). In post_unpack ist der
+			// Speicher fuer Text-Dvars noch nicht bereit -> Absturz 0xC0000005 beim Spielstart
+			scheduler::once([]()
+			{
+				register_dvars();
+				scheduler::loop(lobby_frame, scheduler::pipeline::main, 50ms);
+			}, scheduler::pipeline::main);
 
 			command::add("coop_host", []()
 			{
