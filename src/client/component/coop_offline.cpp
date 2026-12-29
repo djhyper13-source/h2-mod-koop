@@ -10,8 +10,17 @@
 
 #include <utils/hook.hpp>
 #include <utils/string.hpp>
+#include <utils/io.hpp>
 
-// coop_offline: Stufe 6.1 fuer den Koop-Fork (h2-mod-koop)
+#include <random>
+
+// coop_offline: Stufe 7 fuer den Koop-Fork (h2-mod-koop)
+// 7:   Test des eingebauten MW2-Koop-Netzcodes (gemeinsame Welt: Spieler, KI, Waffen).
+//      Jeder Spieler bekommt eine eigene, feste XUID (players2/coop_xuid.txt), damit der Host
+//      die Beitrittsanfrage nicht mehr fuer seine eigene haelt. Die Engine-Pakete coopConnect,
+//      coopAccept, coopReject, coopAcceptAck und coopLaunch werden in der Konsole protokolliert.
+//      Neue Befehle: coop_native_host | coop_native_join <ip> | coop_native_start [map]
+//                    coop_xuid | coop_xuid_neu
 // 6.1: Text-Dvars ueber Dvar_SetCommand setzen (Dvar_SetString braucht 3 Werte)
 // 6.2: Dvars erst im ersten Frame registrieren (Absturz direkt beim Spielstart)
 //
@@ -929,6 +938,171 @@ namespace coop_offline
 			dv.my_ready = dvars::register_bool("coop_my_ready", false, 0, "Koop: selbst bereit");
 			dv.my_mapok = dvars::register_bool("coop_my_mapok", false, 0, "Koop: Map installiert");
 		}
+
+		// ---------------- Stufe 7: eingebauter Engine-Koop ----------------
+		// Live_GetXuid (0x140632770) ist nur "xor eax, eax; ret" (4 Byte, kein Platz fuer einen
+		// Sprung). Darum werden nur die Aufrufe im Koop-/Lobby-Code umgebogen; Statistik-,
+		// Clan- und Online-Funktionen bekommen weiter 0.
+		constexpr std::uintptr_t xuid_call_sites[] =
+		{
+			0x1403D40D4, // CL_CoOpSendConnectRequest (Client schickt coopConnect)
+			0x1403D41C4,
+			0x1403D70BE,
+			0x1403D9E9E, // Lobby-Status (EXE_HOSTUNREACH)
+			0x1405DF1FD, // Lobby-Sitzung
+			0x1406AF294, // coopAccept (Client)
+			0x1406AF478, // coopConnect (Host): Vergleich Client-XUID mit eigener XUID
+			0x1406AF6F8, // coopConnect (Host): Antwort coopAccept
+			0x1406B080D, // coopAcceptAck
+		};
+
+		constexpr auto xuid_file = "players2/coop_xuid.txt";
+		std::uint64_t fake_xuid = 0;
+
+		std::uint64_t create_xuid()
+		{
+			std::random_device rd;
+			const auto low = ((static_cast<std::uint64_t>(rd()) << 1) | 1) & 0xFFFFFFFFull; // nie 0
+			const auto value = 0x0110000100000000ull | low;
+			utils::io::write_file(xuid_file, utils::string::va("%llX", value));
+			return value;
+		}
+
+		std::uint64_t load_or_create_xuid()
+		{
+			std::string data{};
+			if (utils::io::read_file(xuid_file, &data))
+			{
+				try
+				{
+					const auto value = std::stoull(data, nullptr, 16);
+					if (value != 0)
+					{
+						return value;
+					}
+				}
+				catch (...)
+				{
+				}
+			}
+
+			return create_xuid();
+		}
+
+		std::uint64_t get_xuid_stub(int /*controller*/)
+		{
+			return fake_xuid;
+		}
+
+		// Tabelle der Engine-Koop-Pakete (Name, Funktion) ab 0x140985470
+		using oob_handler_t = void(*)(int, void*, void*);
+
+		struct oob_hook
+		{
+			std::uintptr_t slot;
+			const char* name;
+			oob_handler_t original;
+		};
+
+		oob_hook oob_hooks[] =
+		{
+			{0x140985478, "coopLaunch", nullptr},
+			{0x140985488, "coopConnect", nullptr},
+			{0x140985498, "coopAccept", nullptr},
+			{0x1409854A8, "coopReject", nullptr},
+			{0x1409854B8, "coopSearchedReject", nullptr},
+			{0x1409854C8, "coopAcceptAck", nullptr},
+		};
+
+		std::string netadr_to_string(const void* adr)
+		{
+			if (!adr)
+			{
+				return "?";
+			}
+
+			// netadr_t: +0 Typ, +4 IPv4 (wie 0x0100007F = 127.0.0.1 in coopLaunch), +8 Port
+			const auto* b = static_cast<const std::uint8_t*>(adr);
+			const auto port = *reinterpret_cast<const std::uint16_t*>(b + 8);
+			return utils::string::va("%u.%u.%u.%u (Port-Rohwert %u)", b[4], b[5], b[6], b[7], port);
+		}
+
+		template <size_t I>
+		void oob_stub(const int local_client, void* from, void* msg)
+		{
+			console::info("[coop] Engine-Paket %s von %s\n", oob_hooks[I].name, netadr_to_string(from).data());
+			oob_hooks[I].original(local_client, from, msg);
+		}
+
+		const oob_handler_t oob_stubs[] =
+		{
+			oob_stub<0>, oob_stub<1>, oob_stub<2>, oob_stub<3>, oob_stub<4>, oob_stub<5>,
+		};
+
+		void install_native_coop()
+		{
+			fake_xuid = load_or_create_xuid();
+
+			for (const auto site : xuid_call_sites)
+			{
+				utils::hook::call(site, get_xuid_stub);
+			}
+
+			for (size_t i = 0; i < std::size(oob_hooks); ++i)
+			{
+				auto& hook = oob_hooks[i];
+				hook.original = *reinterpret_cast<oob_handler_t*>(hook.slot);
+				utils::hook::set<oob_handler_t>(hook.slot, oob_stubs[i]);
+			}
+		}
+
+		void add_native_commands()
+		{
+			command::add("coop_xuid", []()
+			{
+				console::info("[coop] Eigene Koop-XUID: %llX (Datei %s)\n", fake_xuid, xuid_file);
+			});
+
+			command::add("coop_xuid_neu", []()
+			{
+				fake_xuid = create_xuid();
+				console::info("[coop] Neue Koop-XUID: %llX - nur noetig, wenn beide Spiele dieselbe haben\n",
+					fake_xuid);
+			});
+
+			command::add("coop_native_host", []()
+			{
+				console::info("[coop] Starte Engine-Listen-Server (startPrivateListen), XUID %llX\n", fake_xuid);
+				command::execute("startPrivateListen", false);
+			});
+
+			command::add("coop_native_join", [](const command::params& params)
+			{
+				if (params.size() < 2)
+				{
+					console::info("Benutzung: coop_native_join <ip des Hosts>\n");
+					return;
+				}
+
+				const auto target = params.join(1);
+				console::info("[coop] Engine-Beitritt zu %s, XUID %llX\n", target.data(), fake_xuid);
+				command::execute("connect " + target, false);
+			});
+
+			command::add("coop_native_start", [](const command::params& params)
+			{
+				const auto map = params.size() >= 2 ? std::string(params[1]) : current_map();
+				if (map.empty())
+				{
+					console::info("Benutzung: coop_native_start <map>, z.B. so_survival_estate\n");
+					return;
+				}
+
+				console::info("[coop] Engine-Start (coopLaunch) mit Map %s\n", map.data());
+				command::execute("set coop_mapname " + map, true);
+				command::execute("coopLaunch", false);
+			});
+		}
 	}
 
 	class component final : public component_interface
@@ -993,7 +1167,11 @@ namespace coop_offline
 					current_wave().data(), get_string(dv.message).data());
 			});
 
-			console::info("[coop] Koop-Lobby (Stufe 6) bereit\n");
+			// Stufe 7
+			install_native_coop();
+			add_native_commands();
+
+			console::info("[coop] Koop-Lobby (Stufe 7) bereit, Koop-XUID %llX\n", fake_xuid);
 		}
 
 		void pre_destroy() override
