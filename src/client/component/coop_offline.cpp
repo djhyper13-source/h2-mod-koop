@@ -7,20 +7,23 @@
 #include "console.hpp"
 #include "game/dvars.hpp"
 #include "scheduler.hpp"
+#include "gsc/script_extension.hpp"
+
+#include <deque>
 
 #include <utils/hook.hpp>
 #include <utils/string.hpp>
-#include <utils/io.hpp>
 
-#include <random>
-
-// coop_offline: Stufe 7 fuer den Koop-Fork (h2-mod-koop)
-// 7:   Test des eingebauten MW2-Koop-Netzcodes (gemeinsame Welt: Spieler, KI, Waffen).
-//      Jeder Spieler bekommt eine eigene, feste XUID (players2/coop_xuid.txt), damit der Host
-//      die Beitrittsanfrage nicht mehr fuer seine eigene haelt. Die Engine-Pakete coopConnect,
-//      coopAccept, coopReject, coopAcceptAck und coopLaunch werden in der Konsole protokolliert.
-//      Neue Befehle: coop_native_host | coop_native_join <ip> | coop_native_start [map]
-//                    coop_xuid | coop_xuid_neu
+// coop_offline: Stufe 8 fuer den Koop-Fork (h2-mod-koop)
+// 8:   Welt-Sync. Die UDP-Verbindung der Lobby bleibt nach dem Start offen (coop_state 7).
+//      Neue GSC-Funktionen fuer mods/survival/scripts/coop.gsc:
+//        coopmode()            0 = kein Koop, 1 = Host, 2 = Client
+//        coopconnected()       1, wenn der Partner in den letzten 5 s etwas geschickt hat
+//        coopsend(text)        schnell, ohne Bestaetigung (Positionen, 20x pro Sekunde)
+//        coopsendreliable(text) mit Bestaetigung + Wiederholung (Kills, Treffer, Wellen)
+//        coopreceive()         naechste Nachricht vom Partner oder ""
+//        coopname()            Name des Partners
+//      Der Host bleibt Chef der Welt: nur er spawnt Gegner, der Client zeigt sie an.
 // 6.1: Text-Dvars ueber Dvar_SetCommand setzen (Dvar_SetString braucht 3 Werte)
 // 6.2: Dvars erst im ersten Frame registrieren (Absturz direkt beim Spielstart)
 //
@@ -104,6 +107,7 @@ namespace coop_offline
 			state_connected = 4,
 			state_failed = 5,
 			state_starting = 6,
+			state_ingame = 7,
 		};
 
 		struct
@@ -125,7 +129,32 @@ namespace coop_offline
 			game::dvar_t* my_ready;
 			game::dvar_t* my_mapok;
 			game::dvar_t* last_ip;
+			game::dvar_t* ingame;
 		} dv{};
+
+		// ---------- Ingame-Kanal (Stufe 8) ----------
+		constexpr auto ingame_ping_interval = std::chrono::milliseconds(1000);
+		constexpr auto ingame_alive_window = std::chrono::seconds(5);
+		constexpr auto reliable_resend = std::chrono::milliseconds(200);
+		constexpr auto reliable_give_up = std::chrono::seconds(60);
+		constexpr size_t max_inbox = 1024;
+		constexpr size_t max_payload = 1200;
+
+		struct reliable_msg
+		{
+			std::uint32_t id;
+			std::string text;
+			steady::time_point first_sent;
+			steady::time_point last_sent;
+		};
+
+		std::mutex net_mutex;
+		std::deque<std::string> inbox;
+		std::vector<reliable_msg> outbox;
+		std::uint32_t next_reliable_id = 1;
+		std::deque<std::uint32_t> seen_reliable; // gegen doppelte Zustellung
+		steady::time_point last_ping{};
+		int ingame_mode = 0; // 1 Host, 2 Client
 
 		SOCKET sock = INVALID_SOCKET;
 		lobby_state state = state_idle;
@@ -551,6 +580,14 @@ namespace coop_offline
 			close_socket();
 			clear_partner();
 			is_host = false;
+			ingame_mode = 0;
+			set_int(dv.ingame, 0);
+			{
+				std::lock_guard _(net_mutex);
+				inbox.clear();
+				outbox.clear();
+				seen_reliable.clear();
+			}
 			set_bool(dv.my_ready, false);
 			set_state(state_idle);
 		}
@@ -658,12 +695,21 @@ namespace coop_offline
 			set_string(dv.lobby_map, map);
 			set_string(dv.lobby_wave, wave);
 			set_string(dv.start_map, map); // coop_lobby.lua laedt die Map
-			close_socket();
-			clear_partner();
-			is_host = false;
+
+			// Stufe 8: Verbindung bleibt offen, damit beide Welten synchron bleiben
+			{
+				std::lock_guard _(net_mutex);
+				inbox.clear();
+				outbox.clear();
+				seen_reliable.clear();
+			}
+
+			ingame_mode = is_host ? 1 : 2;
+			set_int(dv.ingame, ingame_mode);
 			set_bool(dv.my_ready, false);
-			set_state(state_idle);
-			set_message("Map " + map + " wird geladen");
+			last_recv = steady::now();
+			set_state(state_ingame);
+			set_message("Map " + map + " wird geladen (Koop als " + (is_host ? "Host" : "Client") + ")");
 		}
 
 		// ---------- Pakete ----------
@@ -781,7 +827,7 @@ namespace coop_offline
 				set_state(state_failed);
 				set_message("Der Host hat die Lobby geschlossen");
 			}
-			else if (type == "START" && has_partner && p.size() >= 4)
+			else if (type == "START" && has_partner && p.size() >= 4 && state != state_ingame)
 			{
 				// START|map|wave
 				const auto map = clean_field(p[2], 64);
@@ -795,9 +841,131 @@ namespace coop_offline
 			}
 		}
 
+		void push_inbox(std::string text)
+		{
+			std::lock_guard _(net_mutex);
+			if (inbox.size() >= max_inbox)
+			{
+				inbox.pop_front();
+			}
+
+			inbox.emplace_back(std::move(text));
+		}
+
+		void send_ack(const std::uint32_t id)
+		{
+			send_text(partner, utils::string::va("A|%u", id));
+		}
+
+		// Pakete waehrend des Spiels: G (schnell), R (zuverlaessig), A (Bestaetigung), PING, BYE
+		bool handle_ingame_packet(const sockaddr_in& from, const std::string& raw, const std::vector<std::string>& p)
+		{
+			if (state != state_ingame || !has_partner || !same_addr(from, partner))
+			{
+				return false;
+			}
+
+			const auto& type = p[1];
+			last_recv = steady::now();
+
+			if (type == "G")
+			{
+				// alles nach "H2COOP1|G|" ist der Text (darf selbst '|' enthalten)
+				const auto offset = std::strlen(protocol_tag) + 3;
+				if (raw.size() > offset)
+				{
+					push_inbox(raw.substr(offset));
+				}
+				return true;
+			}
+
+			if (type == "R" && p.size() >= 3)
+			{
+				const auto id = static_cast<std::uint32_t>(std::strtoul(p[2].data(), nullptr, 10));
+				send_ack(id);
+
+				{
+					std::lock_guard _(net_mutex);
+					if (std::find(seen_reliable.begin(), seen_reliable.end(), id) != seen_reliable.end())
+					{
+						return true; // schon zugestellt
+					}
+
+					seen_reliable.push_back(id);
+					if (seen_reliable.size() > 512)
+					{
+						seen_reliable.pop_front();
+					}
+				}
+
+				const auto offset = std::strlen(protocol_tag) + 3 + p[2].size() + 1;
+				if (raw.size() > offset)
+				{
+					push_inbox(raw.substr(offset));
+				}
+				return true;
+			}
+
+			if (type == "A" && p.size() >= 3)
+			{
+				const auto id = static_cast<std::uint32_t>(std::strtoul(p[2].data(), nullptr, 10));
+				std::lock_guard _(net_mutex);
+				std::erase_if(outbox, [&](const reliable_msg& m)
+				{
+					return m.id == id;
+				});
+				return true;
+			}
+
+			if (type == "BYE")
+			{
+				push_inbox("BYE");
+				set_message(get_string(dv.partner_name) + " hat das Spiel verlassen");
+				has_partner = false;
+				return true;
+			}
+
+			// PING, STATE, STARTACK usw. halten nur die Verbindung am Leben
+			return true;
+		}
+
+		void ingame_frame()
+		{
+			const auto now = steady::now();
+
+			if (now - last_ping >= ingame_ping_interval)
+			{
+				send_text(partner, "PING");
+				last_ping = now;
+			}
+
+			std::vector<std::pair<std::uint32_t, std::string>> resend;
+			{
+				std::lock_guard _(net_mutex);
+				std::erase_if(outbox, [&](const reliable_msg& m)
+				{
+					return now - m.first_sent >= reliable_give_up;
+				});
+
+				for (auto& m : outbox)
+				{
+					if (now - m.last_sent >= reliable_resend)
+					{
+						m.last_sent = now;
+						resend.emplace_back(m.id, m.text);
+					}
+				}
+			}
+
+			for (const auto& [id, text] : resend)
+			{
+				send_text(partner, utils::string::va("R|%u|", id) + text);
+			}
+		}
+
 		void receive_packets()
 		{
-			char buffer[1024];
+			char buffer[2048];
 			for (auto i = 0; i < 64 && sock != INVALID_SOCKET; ++i)
 			{
 				sockaddr_in from{};
@@ -821,6 +989,16 @@ namespace coop_offline
 				if (parts.size() < 2 || parts[0] != protocol_tag)
 				{
 					continue;
+				}
+
+				if (handle_ingame_packet(from, std::string(buffer, static_cast<size_t>(len)), parts))
+				{
+					continue;
+				}
+
+				if (state == state_ingame)
+				{
+					continue; // fremde Pakete waehrend des Spiels ignorieren
 				}
 
 				if (is_host)
@@ -868,6 +1046,16 @@ namespace coop_offline
 					set_state(state_failed);
 					set_message("Keine Antwort von " + target +
 						" - IP, Port und Firewall pruefen, Host muss die Lobby offen haben");
+				}
+				return;
+			}
+
+			if (state == state_ingame)
+			{
+				// waehrend des Spiels nie automatisch trennen: Map-Laden kann lange dauern
+				if (has_partner)
+				{
+					ingame_frame();
 				}
 				return;
 			}
@@ -937,171 +1125,7 @@ namespace coop_offline
 			dv.my_level = dvars::register_int("coop_my_level", 1, 0, 1000, 0, "Koop: eigenes Level");
 			dv.my_ready = dvars::register_bool("coop_my_ready", false, 0, "Koop: selbst bereit");
 			dv.my_mapok = dvars::register_bool("coop_my_mapok", false, 0, "Koop: Map installiert");
-		}
-
-		// ---------------- Stufe 7: eingebauter Engine-Koop ----------------
-		// Live_GetXuid (0x140632770) ist nur "xor eax, eax; ret" (4 Byte, kein Platz fuer einen
-		// Sprung). Darum werden nur die Aufrufe im Koop-/Lobby-Code umgebogen; Statistik-,
-		// Clan- und Online-Funktionen bekommen weiter 0.
-		constexpr std::uintptr_t xuid_call_sites[] =
-		{
-			0x1403D40D4, // CL_CoOpSendConnectRequest (Client schickt coopConnect)
-			0x1403D41C4,
-			0x1403D70BE,
-			0x1403D9E9E, // Lobby-Status (EXE_HOSTUNREACH)
-			0x1405DF1FD, // Lobby-Sitzung
-			0x1406AF294, // coopAccept (Client)
-			0x1406AF478, // coopConnect (Host): Vergleich Client-XUID mit eigener XUID
-			0x1406AF6F8, // coopConnect (Host): Antwort coopAccept
-			0x1406B080D, // coopAcceptAck
-		};
-
-		constexpr auto xuid_file = "players2/coop_xuid.txt";
-		std::uint64_t fake_xuid = 0;
-
-		std::uint64_t create_xuid()
-		{
-			std::random_device rd;
-			const auto low = ((static_cast<std::uint64_t>(rd()) << 1) | 1) & 0xFFFFFFFFull; // nie 0
-			const auto value = 0x0110000100000000ull | low;
-			utils::io::write_file(xuid_file, utils::string::va("%llX", value));
-			return value;
-		}
-
-		std::uint64_t load_or_create_xuid()
-		{
-			std::string data{};
-			if (utils::io::read_file(xuid_file, &data))
-			{
-				try
-				{
-					const auto value = std::stoull(data, nullptr, 16);
-					if (value != 0)
-					{
-						return value;
-					}
-				}
-				catch (...)
-				{
-				}
-			}
-
-			return create_xuid();
-		}
-
-		std::uint64_t get_xuid_stub(int /*controller*/)
-		{
-			return fake_xuid;
-		}
-
-		// Tabelle der Engine-Koop-Pakete (Name, Funktion) ab 0x140985470
-		using oob_handler_t = void(*)(int, void*, void*);
-
-		struct oob_hook
-		{
-			std::uintptr_t slot;
-			const char* name;
-			oob_handler_t original;
-		};
-
-		oob_hook oob_hooks[] =
-		{
-			{0x140985478, "coopLaunch", nullptr},
-			{0x140985488, "coopConnect", nullptr},
-			{0x140985498, "coopAccept", nullptr},
-			{0x1409854A8, "coopReject", nullptr},
-			{0x1409854B8, "coopSearchedReject", nullptr},
-			{0x1409854C8, "coopAcceptAck", nullptr},
-		};
-
-		std::string netadr_to_string(const void* adr)
-		{
-			if (!adr)
-			{
-				return "?";
-			}
-
-			// netadr_t: +0 Typ, +4 IPv4 (wie 0x0100007F = 127.0.0.1 in coopLaunch), +8 Port
-			const auto* b = static_cast<const std::uint8_t*>(adr);
-			const auto port = *reinterpret_cast<const std::uint16_t*>(b + 8);
-			return utils::string::va("%u.%u.%u.%u (Port-Rohwert %u)", b[4], b[5], b[6], b[7], port);
-		}
-
-		template <size_t I>
-		void oob_stub(const int local_client, void* from, void* msg)
-		{
-			console::info("[coop] Engine-Paket %s von %s\n", oob_hooks[I].name, netadr_to_string(from).data());
-			oob_hooks[I].original(local_client, from, msg);
-		}
-
-		const oob_handler_t oob_stubs[] =
-		{
-			oob_stub<0>, oob_stub<1>, oob_stub<2>, oob_stub<3>, oob_stub<4>, oob_stub<5>,
-		};
-
-		void install_native_coop()
-		{
-			fake_xuid = load_or_create_xuid();
-
-			for (const auto site : xuid_call_sites)
-			{
-				utils::hook::call(site, get_xuid_stub);
-			}
-
-			for (size_t i = 0; i < std::size(oob_hooks); ++i)
-			{
-				auto& hook = oob_hooks[i];
-				hook.original = *reinterpret_cast<oob_handler_t*>(hook.slot);
-				utils::hook::set<oob_handler_t>(hook.slot, oob_stubs[i]);
-			}
-		}
-
-		void add_native_commands()
-		{
-			command::add("coop_xuid", []()
-			{
-				console::info("[coop] Eigene Koop-XUID: %llX (Datei %s)\n", fake_xuid, xuid_file);
-			});
-
-			command::add("coop_xuid_neu", []()
-			{
-				fake_xuid = create_xuid();
-				console::info("[coop] Neue Koop-XUID: %llX - nur noetig, wenn beide Spiele dieselbe haben\n",
-					fake_xuid);
-			});
-
-			command::add("coop_native_host", []()
-			{
-				console::info("[coop] Starte Engine-Listen-Server (startPrivateListen), XUID %llX\n", fake_xuid);
-				command::execute("startPrivateListen", false);
-			});
-
-			command::add("coop_native_join", [](const command::params& params)
-			{
-				if (params.size() < 2)
-				{
-					console::info("Benutzung: coop_native_join <ip des Hosts>\n");
-					return;
-				}
-
-				const auto target = params.join(1);
-				console::info("[coop] Engine-Beitritt zu %s, XUID %llX\n", target.data(), fake_xuid);
-				command::execute("connect " + target, false);
-			});
-
-			command::add("coop_native_start", [](const command::params& params)
-			{
-				const auto map = params.size() >= 2 ? std::string(params[1]) : current_map();
-				if (map.empty())
-				{
-					console::info("Benutzung: coop_native_start <map>, z.B. so_survival_estate\n");
-					return;
-				}
-
-				console::info("[coop] Engine-Start (coopLaunch) mit Map %s\n", map.data());
-				command::execute("set coop_mapname " + map, true);
-				command::execute("coopLaunch", false);
-			});
+			dv.ingame = dvars::register_int("coop_ingame", 0, 0, 2, 0, "Koop: 0 aus, 1 Host, 2 Client (im Spiel)");
 		}
 	}
 
@@ -1155,6 +1179,92 @@ namespace coop_offline
 				request_start();
 			});
 
+			// ---------- Stufe 8: GSC-Schnittstelle fuer scripts/coop.gsc ----------
+			gsc::add_function("coopmode", []()
+			{
+				game::Scr_AddInt(state == state_ingame ? ingame_mode : 0);
+			});
+
+			gsc::add_function("coopconnected", []()
+			{
+				const auto ok = state == state_ingame && has_partner &&
+					steady::now() - last_recv < ingame_alive_window;
+				game::Scr_AddInt(ok ? 1 : 0);
+			});
+
+			gsc::add_function("coopname", []()
+			{
+				auto name = get_string(dv.partner_name);
+				if (name.empty())
+				{
+					name = "Partner";
+				}
+
+				game::Scr_AddString(name.data());
+			});
+
+			gsc::add_function("coopsend", []()
+			{
+				const auto* text = game::Scr_GetString(0);
+				if (state != state_ingame || !has_partner || !text)
+				{
+					return;
+				}
+
+				std::string payload = text;
+				if (payload.size() > max_payload)
+				{
+					payload.resize(max_payload);
+				}
+
+				send_text(partner, "G|" + payload);
+			});
+
+			gsc::add_function("coopsendreliable", []()
+			{
+				const auto* text = game::Scr_GetString(0);
+				if (state != state_ingame || !has_partner || !text)
+				{
+					return;
+				}
+
+				std::string payload = text;
+				if (payload.size() > max_payload)
+				{
+					payload.resize(max_payload);
+				}
+
+				const auto now = steady::now();
+				std::uint32_t id;
+				{
+					std::lock_guard _(net_mutex);
+					id = next_reliable_id++;
+					outbox.push_back({id, payload, now, now});
+				}
+
+				send_text(partner, utils::string::va("R|%u|", id) + payload);
+			});
+
+			gsc::add_function("coopreceive", []()
+			{
+				if (state == state_ingame && sock != INVALID_SOCKET)
+				{
+					receive_packets(); // sofort abholen, nicht erst im naechsten 50-ms-Takt
+				}
+
+				std::string text;
+				{
+					std::lock_guard _(net_mutex);
+					if (!inbox.empty())
+					{
+						text = std::move(inbox.front());
+						inbox.pop_front();
+					}
+				}
+
+				game::Scr_AddString(text.data());
+			});
+
 			command::add("coop_status", []()
 			{
 				console::info("[coop] Status %d, Host %d, Port %d, IP %s\n", get_int(dv.state), is_host ? 1 : 0,
@@ -1167,11 +1277,7 @@ namespace coop_offline
 					current_wave().data(), get_string(dv.message).data());
 			});
 
-			// Stufe 7
-			install_native_coop();
-			add_native_commands();
-
-			console::info("[coop] Koop-Lobby (Stufe 7) bereit, Koop-XUID %llX\n", fake_xuid);
+			console::info("[coop] Koop-Lobby + Welt-Sync (Stufe 8) bereit\n");
 		}
 
 		void pre_destroy() override
